@@ -1,0 +1,133 @@
+/**
+ * CRM Email Automation
+ * - Sends Deal Closed email once per project (marks Status = "Email Sent")
+ * - Sends Follow-up reminder every 7 days after last interaction for open projects
+ * - CCs your email and logs every sent email in "Email Log" sheet
+ *
+ * IMPORTANT:
+ * - Projects sheet must have header row with "Project ID","Customer ID",
+ *   "Interaction Date","Notes","Deal Won?","Status" (or adjust header names below)
+ * - Customers sheet must contain Project ID in column B and Email in column D (or adjust code)
+ */
+
+function sendCRMEmails() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const projectsSheet = ss.getSheetByName("Projects");
+  const customersSheet = ss.getSheetByName("Customers");
+  const logSheetName = "Email Log";
+
+  if (!projectsSheet || !customersSheet) {
+    SpreadsheetApp.getUi().alert("Missing Projects or Customers sheet. Please check sheet names.");
+    return;
+  }
+
+  // Create log sheet if not exists
+  let logSheet = ss.getSheetByName(logSheetName);
+  if (!logSheet) {
+    logSheet = ss.insertSheet(logSheetName);
+    logSheet.appendRow(["Date Sent", "Project ID", "Email Type", "Customer Email", "Result", "Notes"]);
+  }
+
+  // === EDIT THESE LINES to your info ===
+  const yourEmail = "thiyageshr@email.com"; // <-- change to your email (for CC)
+  const yourName = "Thiyagesh R";         // <-- change to your name
+  const yourCompany = "Your Company";     // <-- change to your company
+  const REMINDER_DAYS = 7;                // reminder threshold in days
+  // =====================================
+
+  const projValues = projectsSheet.getDataRange().getValues();
+  const projHeaders = projValues[0].map(h => String(h).trim());
+
+  // find header indexes
+  const colProjectId = projHeaders.indexOf("Project ID");
+  const colCustomerId = projHeaders.indexOf("Customer ID");
+  const colInteraction = projHeaders.indexOf("Interaction Date");
+  const colNotes = projHeaders.indexOf("Notes");
+  const colDealWon = projHeaders.indexOf("Deal Won?");
+  const colStatus = projHeaders.indexOf("Status");
+
+  if (colProjectId < 0 || colInteraction < 0 || colDealWon < 0) {
+    SpreadsheetApp.getUi().alert("Projects sheet headers not found. Make sure headers include Project ID, Interaction Date, Deal Won?, Status, Notes, Customer ID.");
+    return;
+  }
+
+  // Read customers data once
+  const custValues = customersSheet.getDataRange().getValues();
+  // columns in Customers sheet: A=0 B=1 C=2 D=3 ...
+  // We expect Project ID in B (index 1) and Email in D (index 3)
+  const CUST_COL_PROJECTID = 1;
+  const CUST_COL_EMAIL = 3;
+  const CUST_COL_CUSTOMERID = 0; // if you want fallback lookup by customer id
+
+  const today = new Date();
+
+  for (let r = 1; r < projValues.length; r++) {
+    const row = projValues[r];
+    const projectId = String(row[colProjectId] || "").trim();
+    const customerId = String(row[colCustomerId] || "").trim();
+    const interactionRaw = row[colInteraction];
+    const notes = String(row[colNotes] || "");
+    const dealWon = String(row[colDealWon] || "").trim();
+    const status = String(row[colStatus] || "").trim();
+
+    if (!projectId) continue;
+
+    // find customer email by Project ID in Customers sheet (Col B) first
+    let custEmail = "";
+    for (let cr = 1; cr < custValues.length; cr++) {
+      if (String(custValues[cr][CUST_COL_PROJECTID] || "").toString().trim() === projectId) {
+        custEmail = String(custValues[cr][CUST_COL_EMAIL] || "").trim();
+        break;
+      }
+    }
+    // fallback: if not found by project id, try find by customer id (Col A)
+    if (!custEmail && customerId) {
+      for (let cr = 1; cr < custValues.length; cr++) {
+        if (String(custValues[cr][CUST_COL_CUSTOMERID] || "").toString().trim() === customerId) {
+          custEmail = String(custValues[cr][CUST_COL_EMAIL] || "").trim();
+          break;
+        }
+      }
+    }
+    if (!custEmail) {
+      // nothing to send to; log and continue
+      logSheet.appendRow([new Date(), projectId, "No Email", "", "❌ No customer email found", notes]);
+      continue;
+    }
+
+    // parse interaction date safely
+    let lastInteraction = null;
+    if (interactionRaw instanceof Date && !isNaN(interactionRaw)) {
+      lastInteraction = interactionRaw;
+    } else if (interactionRaw) {
+      const parsed = new Date(interactionRaw);
+      if (!isNaN(parsed)) lastInteraction = parsed;
+    }
+
+    try {
+      // 1) Deal closed email (send once)
+      if (dealWon.toLowerCase() === "yes" && status !== "Email Sent") {
+        const subject = `🎉 Deal Closed: ${projectId}`;
+        const body = `Hello,\n\nThe project ${projectId} has been successfully closed.\n\nCongratulations!\n\nRegards,\n${yourName}\n${yourCompany}`;
+        MailApp.sendEmail({ to: custEmail, cc: yourEmail, subject: subject, body: body });
+        // write "Email Sent" into Status column
+        projectsSheet.getRange(r + 1, colStatus + 1).setValue("Email Sent");
+        logSheet.appendRow([new Date(), projectId, "Deal Closed", custEmail, "✅ Sent", notes]);
+        continue; // done with this row
+      }
+
+      // 2) Follow-up reminder: only if not won and we have a lastInteraction
+      if (dealWon.toLowerCase() !== "yes" && lastInteraction) {
+        const daysDiff = Math.floor((today - lastInteraction) / (1000 * 60 * 60 * 24));
+        if (daysDiff >= REMINDER_DAYS && daysDiff % REMINDER_DAYS === 0) {
+          const subject = `⏰ Follow-up Reminder: ${projectId}`;
+          const body = `Hello,\n\nIt’s been ${daysDiff} days since the last interaction for project ${projectId}.\n\nLast note: ${notes || "No notes recorded."}\n\nPlease follow up soon.\n\nRegards,\n${yourName}\n${yourCompany}`;
+          MailApp.sendEmail({ to: custEmail, cc: yourEmail, subject: subject, body: body });
+          logSheet.appendRow([new Date(), projectId, "Follow-up Reminder", custEmail, "✅ Sent", notes]);
+        }
+      }
+    } catch (err) {
+      logSheet.appendRow([new Date(), projectId, "Error", custEmail, "❌ " + err.message, notes]);
+    }
+  } // for each project row
+}
